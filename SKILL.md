@@ -1,0 +1,74 @@
+---
+name: methods-experiments-writer
+description: 把散落的实验材料（代码、配置文件、训练日志、数据说明、实验记录）整理成要素齐全、参数可溯源、可复现的论文"方法与实验"章节，并对材料缺口生成追问清单。当用户要求撰写、补写、修改或校对论文的方法、实验设置、实验章节，或输入为项目代码仓库、配置、日志、实验笔记并要求成稿时使用。不适用于：脱离材料凭记忆写作、撰写引言/相关工作/结果分析章节、非科研实验类文体。
+---
+
+# methods-experiments-writer：方法与实验章节写作
+
+将零散的科研实验材料转化为一节可投稿的方法与实验章节，覆盖六类要素：**方法步骤、实验设置、参数与来源、数据集与划分、对照实验、可复现性与限制条件**。核心机制是"抽取事实 → 对齐正文 → 机检溯源 → 缺口追问"，而不是套用填空模板：正文中的每个数值都要能回到具体材料的具体位置，材料给不出的地方显式标注并交作者确认。
+
+## 工作流程（必须按序执行）
+
+### 0. 识别输入与任务边界
+- 读取任务说明（Harbor 运行时为 `/input/task.md` 与 `/input/case.json`；交互使用时为用户给出的材料目录与写作要求）。
+- 确认：材料位置、目标体裁与语言、篇幅、受众。**不凭文件名或领域标签假设材料内容**，以实际读到的文件为准。
+- 若 case.json 含 output_contract，其字段必须原样出现在最终 `result.json` 中，并附 `case_id`。
+- 在输出目录（Harbor：`/app/output`；交互：用户指定目录）先落一份最小 `result.json`（状态 `partial`），随后每完成一个要素就地更新，防止中断丢稿。
+
+### 1. 盘点材料
+运行 `scripts/scan_materials.py <材料目录> <work/materials.json>`（Harbor 工作目录为 `/app/work`）。
+- 按 config / code / log / data_doc / doc 分类；缺失的类别记入 `warnings`，并在最终缺口清单中体现。
+- 材料为空或全部不可读 → 状态 `cannot_judge`，说明原因，不编造章节。
+- 超大仓库：优先读入口脚本、配置文件、最新日志与 README；抽样范围写入 result.json 的 uncertainty。
+
+### 2. 抽取事实
+运行 `scripts/extract_facts.py <材料目录> <work/facts.jsonl>`。
+- 脚本从配置、代码默认值、命令行参数、日志键值对中抽取"名称—取值—来源(文件:行)"候选事实。
+- **Agent 必须抽样人工核对**：每个来源文件至少核对 3 条，剔除误抽（注释、示例值、被覆盖的旧值），核对结论写入 result.json 的 verification。
+- 论文 PDF、实验笔记等散文材料由 Agent 直接阅读提取，同样按"名称/取值/来源"格式补入 facts.jsonl（source 写页码或行号）。
+
+### 3. 建立章节骨架
+以 `assets/methods-section.template.md` 为骨架，包含六要素全部小节。要素的必填子项见 `references/element-checklist.md`；任务说明另有结构要求时以任务说明为准，但六要素覆盖检查仍然执行。
+
+### 4. 填充正文与参数表
+- 正文中的每个数值、版本号、划分比例、随机种子、重复次数必须来自 facts.jsonl 或材料原文；参数表（`assets/parameter-table.template.md`）逐条登记"名称/取值/单位/作用对象/来源/状态"。
+- 材料冲突（如同一参数在配置与日志中取值不同）按 `references/source-priority.md` 处理：并置双方及来源、标注待确认，**不得为段落顺畅任选一个值**。
+- 材料未给出的必填项写入追问清单（`assets/gap-questions.template.md`），正文对应位置标注 `[待作者确认]`，不得推测填补。
+- 主张强度沿用材料证据层级：日志/实测结果用"表明"，单次运行用"初步表明"，作者计划用"拟"。
+
+### 5. 机检一致性与覆盖度
+运行 `scripts/check_consistency.py <章节.md> <work/facts.jsonl> <work/report.json>`。
+- `UNSOURCED`（正文数值找不到来源）→ 回到材料溯源；确认无来源的数值必须删除或标注 `[待作者确认]`（该行视为已处置，不计失败）。
+- `CONFLICT`（同名参数多个取值）→ 按第 4 步并置处理。
+- `element_coverage` 六要素有缺 → 补写或在缺口清单说明材料不足。
+- 退出码非 0 时逐条修复，直至通过；确实无法修复的项写入 result.json 的 uncertainties 并说明原因。
+
+### 6. 输出
+写入输出目录：
+- `methods_experiments.md`：章节成稿（可编辑）。
+- `gap_questions.md`：追问清单（含已查范围与建议补充材料）。
+- `evidence_map.json`：正文事实 → 来源映射。
+- `result.json`：结构见 `references/output-contract.md`；状态取值 `success / partial / cannot_judge / refused`，附未决项、不确定性、需人工确认项与修改记录。
+
+### 7. 预算与增量保存
+模型请求与时间预算有限：每个要素成稿后立即落盘，再回头润色；优先级为 参数表与来源 > 复现清单 > 数据集与对照 > 步骤行文。
+
+## 诚实性硬规则
+1. 材料未报告 → 标注 `[待作者确认]` 并列入追问清单；材料冲突 → 并置双方及出处；无法判断 → 写明原因。三者不得写成事实。
+2. 正文数值必须能通过 check_consistency.py 溯源；机检未通过不得宣称"已与配置/日志核对一致"。
+3. 部分完成也必须产出可用的部分稿，并标明覆盖范围与缺口。
+4. 不编造软件版本、硬件型号、数据集规模、随机种子或运行命令；无法提取时写"材料未提供，需人工确认"。
+
+## 异常处理速查
+材料只有论文 PDF 无代码、只有代码无日志、配置文件相互冲突、扫描件、中英文混合材料、加密或权限不足、超大仓库、材料为空：见 `references/edge-cases.md`。
+
+## 资源清单
+- `scripts/scan_materials.py`：材料目录盘点与分类（stdlib）。
+- `scripts/extract_facts.py`：从配置/代码/日志抽取参数候选事实（stdlib；YAML 有 pyyaml 则用之，否则内置简化解析）。
+- `scripts/check_consistency.py`：正文数值溯源、参数冲突与六要素覆盖机检。
+- `assets/methods-section.template.md`、`assets/parameter-table.template.md`、`assets/gap-questions.template.md`：章节、参数表、追问清单模板。
+- `references/element-checklist.md`：六要素必填子项清单。
+- `references/source-priority.md`：来源优先级、冲突并置与数值引用规则。
+- `references/edge-cases.md`：异常与边缘情况处置。
+- `references/output-contract.md`：result.json 规范。
+- `examples/`：最小调用示例（合成材料演示，非正式测试结果）。
