@@ -21,7 +21,6 @@ import math
 import re
 import sys
 
-RE_NUM = re.compile(r"(?<![A-Za-z0-9_.])([+\-−]?\d+(?:\.\d+)?(?:[eE][+\-−]?\d+)?%?)(?![A-Za-z0-9_-]|\.\d)")
 RE_ACK = re.compile(r"待作者确认|待确认|TOCONFIRM", re.I)
 # 扫描前掩蔽: 标题编号（## 1 / ## 1.2）、文件:行 引用（train.py:5）
 # 与 GPU 设备序号（cuda:0）——这些数字不是参数取值
@@ -43,11 +42,17 @@ TIME_UNITS = {"ms": 1e-3, "s": 1.0, "sec": 1.0, "secs": 1.0,
               "d": 86400.0, "day": 86400.0, "days": 86400.0,
               "毫秒": 1e-3, "秒": 1.0, "分钟": 60.0, "小时": 3600.0,
               "天": 86400.0, "日": 86400.0}
-_UNIT_ALT = (r"ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|h|s|days?|d|"
-             r"毫秒|秒|分钟|小时|天|日")
-RE_UNIT = re.compile(r"\s*(" + _UNIT_ALT + r")(?![A-Za-z])", re.I)
+PHYSICAL_UNITS = {"Pa": ("pressure_pa", 1.0), "kPa": ("pressure_pa", 1e3),
+                  "MPa": ("pressure_pa", 1e6), "GPa": ("pressure_pa", 1e9),
+                  "mPa": ("pressure_pa", 1e-3), "°C": ("celsius", 1.0),
+                  "℃": ("celsius", 1.0), "K": ("kelvin", 1.0)}
+_UNIT_ALT = ("|".join(map(re.escape, sorted(PHYSICAL_UNITS, key=len, reverse=True))) +
+             r"|(?i:ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|h|s|days?|d|毫秒|秒|分钟|小时|天|日)")
+RE_UNIT = re.compile(r"\s*(" + _UNIT_ALT + r")(?![A-Za-z])")
 RE_QTY = re.compile(r"^\s*([+\-−]?\d+(?:\.\d+)?(?:[eE][+\-−]?\d+)?)(%?)\s*"
-                    r"(" + _UNIT_ALT + r")?\s*$", re.I)
+                    r"(" + _UNIT_ALT + r")?\s*$")
+RE_NUM = re.compile(r"(?<![A-Za-z0-9_.])([+\-−]?\d+(?:\.\d+)?(?:[eE][+\-−]?\d+)?%?)"
+                    r"(?:(?=(?:" + _UNIT_ALT + r")(?![A-Za-z]))|(?![A-Za-z0-9_-]|\.\d))")
 
 ELEMENTS = {
     "方法步骤": ["方法步骤", "实验步骤", "方法概述", "实验流程", "method",
@@ -77,6 +82,9 @@ def norm_qty(value, pct=False, unit=None):
     if value is None:
         return None
     v = float(value)
+    if unit in PHYSICAL_UNITS:
+        dimension, factor = PHYSICAL_UNITS[unit]
+        return (dimension, v * factor)
     if unit is not None:
         unit = unit.lower()
     if pct:
@@ -189,6 +197,8 @@ def main(argv):
             hit = value_matches(token, unit, by_alias[key] if key else facts_by_val)
             rec = {"token": token, "line": i,
                    "context": line.strip()[:160]}
+            if unit:
+                rec["unit"] = unit
             if hit:
                 rec["source"] = ["%s:%s (%s=%s)" % (h["source"], h["line"],
                                                     h["name"], h["value"])
