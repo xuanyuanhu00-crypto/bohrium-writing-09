@@ -137,8 +137,26 @@ def parse_structured(path, rel, facts, seen):
                     pairs.append((m.group(1), m.group(2)))
     else:
         return False
+
+    # 尽力回定位每个键在源文件中的行号（结构化解析本身不带行号）；
+    # 定位不到保持 0，并在调用方如实可见。
+    lines = text.splitlines()
+    used_lines = set()
+
+    def find_lineno(key, val):
+        last = re.escape(key.rsplit(".", 1)[-1])
+        pat = re.compile(r"^\s*[\"']?%s[\"']?\s*[:=]" % last)
+        vstr = str(val)
+        for i, raw in enumerate(lines, 1):
+            if i in used_lines:
+                continue
+            if pat.search(raw) and (not vstr or vstr in raw):
+                used_lines.add(i)
+                return i
+        return 0
+
     for key, val in pairs:
-        emit(facts, seen, key, str(val), "config", rel, 0,
+        emit(facts, seen, key, str(val), "config", rel, find_lineno(key, val),
              "%s = %s" % (key, val))
     return True
 

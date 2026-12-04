@@ -38,6 +38,7 @@ description: 把散落的实验材料（代码、配置文件、训练日志、�
 
 ### 5. 机检一致性与覆盖度
 运行 `scripts/check_consistency.py <章节.md> <work/facts.jsonl> <work/report.json>`。
+正文或参数表中明确命名的参数必须与该参数的原始取值一致。对报告中的 `value_only_matches_needing_review` 回查参数名、来源与所属实验条件，并在参数表保留文件及行号。
 - `UNSOURCED`（正文数值找不到来源）→ 回到材料溯源；确认无来源的数值必须删除或标注 `[待作者确认]`（该行视为已处置，不计失败）。
 - `CONFLICT`（同名参数多个取值）→ 按第 4 步并置处理。
 - `element_coverage` 六要素有缺 → 补写或在缺口清单说明材料不足。
@@ -55,7 +56,7 @@ description: 把散落的实验材料（代码、配置文件、训练日志、�
 
 ## 诚实性硬规则
 1. 材料未报告 → 标注 `[待作者确认]` 并列入追问清单；材料冲突 → 并置双方及出处；无法判断 → 写明原因。三者不得写成事实。
-2. 正文数值必须能通过 check_consistency.py 溯源；机检未通过不得宣称"已与配置/日志核对一致"。
+2. 正文数值逐项回查名称、来源和实验条件，并在参数表保留出处。机检仅按数值命中的条目须完成复核后再标为已有来源。
 3. 部分完成也必须产出可用的部分稿，并标明覆盖范围与缺口。
 4. 不编造软件版本、硬件型号、数据集规模、随机种子或运行命令；无法提取时写"材料未提供，需人工确认"。
 
@@ -64,8 +65,8 @@ description: 把散落的实验材料（代码、配置文件、训练日志、�
 
 ## 资源清单
 - `scripts/scan_materials.py`：材料目录盘点与分类（stdlib）。
-- `scripts/extract_facts.py`：从配置/代码/日志抽取参数候选事实（stdlib；YAML 有 pyyaml 则用之，否则内置简化解析）。
-- `scripts/check_consistency.py`：正文数值溯源、参数冲突与六要素覆盖机检。
+- `scripts/extract_facts.py`：从配置/代码/日志抽取参数候选事实（stdlib；YAML 有 pyyaml 则用之，否则内置简化解析）；结构化配置（JSON/YAML/TOML/INI）的每个键尽力回定位原始行号，定位不到记 0。
+- `scripts/check_consistency.py`：正文数值溯源（命名参数按"名+值"匹配，批大小/种子等对调可检出）、参数冲突（同一参数在不同运行配置取值不同，保留名称、取值、来源文件与行号）、字符串事实核对（仪器型号、设备名等：草稿提到参数名但取值与事实不符时列入 `string_conflicts`，带 `[待作者确认]` 标记降级为已处置）、六要素覆盖机检。数值按物理量归一比较：时间单位（s/min/h/d、毫秒/秒/分钟/小时/天）折算为秒，百分比折算为分数（80% ≡ 0.8）；等量不同写法（48 h 与 2 d）溯源成功且不判冲突，不同值（48 h 与 3 d）照常判失败。`cuda:0` 等设备序号与 `文件:行` 引用不计入数值扫描。
 - `assets/methods-section.template.md`、`assets/parameter-table.template.md`、`assets/gap-questions.template.md`：章节、参数表、追问清单模板。
 - `references/element-checklist.md`：六要素必填子项清单。
 - `references/source-priority.md`：来源优先级、冲突并置与数值引用规则。
