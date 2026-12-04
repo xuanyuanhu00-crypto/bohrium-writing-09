@@ -190,11 +190,29 @@ def scan_lines(path, rel, cat, facts, seen):
                 emit(facts, seen, m.group(1), m.group(2), kind, rel, i, line)
 
 
+def write_evidence_table(path, facts):
+    """Put each candidate value next to its source and source category."""
+    def cell(value):
+        return " ".join(str(value).split()).replace("|", r"\|")
+
+    rows = ["# 方法参数证据表", "", "| 参数 | 原始取值 | 材料类型 | 定位 |",
+            "| --- | --- | --- | --- |"]
+    for fact in sorted(facts, key=lambda item: (item["norm"], item["source"], item["line"], item["value"])):
+        locator = f"{fact['source']}:{fact['line']}" if fact["line"] else f"{fact['source']}（行号未定位）"
+        rows.append("| " + " | ".join(map(cell, (fact["name"], fact["value"], fact["kind"], locator))) + " |")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(rows) + "\n")
+
+
 def main(argv):
-    if len(argv) != 3:
-        sys.stderr.write("usage: extract_facts.py <materials_dir> <out.jsonl>\n")
+    if len(argv) not in (3, 5) or (len(argv) == 5 and argv[3] != "--evidence-table"):
+        sys.stderr.write("usage: extract_facts.py <materials_dir> <out.jsonl> [--evidence-table <table.md>]\n")
         return 2
     root, out_path = argv[1], argv[2]
+    table_path = argv[4] if len(argv) == 5 else None
+    if table_path and os.path.normcase(os.path.realpath(table_path)) == os.path.normcase(os.path.realpath(out_path)):
+        sys.stderr.write("error: evidence table and JSONL output need different paths\n")
+        return 2
     if not os.path.isdir(root):
         sys.stderr.write("error: not a directory: %s\n" % root)
         return 2
@@ -220,6 +238,8 @@ def main(argv):
     with open(out_path, "w", encoding="utf-8") as fh:
         for f in facts:
             fh.write(json.dumps(f, ensure_ascii=False) + "\n")
+    if table_path:
+        write_evidence_table(table_path, facts)
     sys.stdout.write("extracted %d candidate facts (pyyaml: %s)\n"
                      % (len(facts), "yes" if yaml else "no"))
     return 0

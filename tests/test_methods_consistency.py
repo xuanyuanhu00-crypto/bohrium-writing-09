@@ -50,6 +50,55 @@ def test_correct_case_passes(tmp_path):
     assert rep["missing_elements"] == []
 
 
+def test_run_claim_cannot_use_only_a_config_value(tmp_path):
+    proc, report, _ = run_pipeline(tmp_path, fb.DRAFT_OK.replace("训练轮数设为 100", "实际运行训练轮数设为 100"))
+    assert proc.returncode == 1
+    assert any(item["parameter"] == "训练轮数" and item["available_source_kinds"] == ["config"]
+               for item in report["source_role_mismatches"])
+
+
+def test_distinct_logged_value_and_config_are_preserved_without_open_conflict(tmp_path):
+    base = fb.build_materials(tmp_path / "materials")
+    (tmp_path / "materials/logs/train.log").write_text(fb.TRAIN_LOG + "epochs=80\n", encoding="utf-8")
+    facts, draft, report = (tmp_path / name for name in ("facts.jsonl", "draft.md", "report.json"))
+    draft.write_text(fb.DRAFT_OK.replace("训练轮数设为 100。", "配置训练轮数设为 100。\n实际运行训练轮数为 80。"),
+                     encoding="utf-8")
+    proc = subprocess.run([sys.executable, os.path.join(SCRIPTS, "extract_facts.py"), base, str(facts)],
+                          capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    proc = subprocess.run([sys.executable, os.path.join(SCRIPTS, "check_consistency.py"), str(draft), str(facts), str(report)],
+                          capture_output=True)
+    checked = json.loads(report.read_text(encoding="utf-8"))
+    assert proc.returncode == 0, checked
+    assert any(row["name"] == "epochs" and row["distinguished_by_source_role"] for row in checked["conflicts"])
+
+
+def test_distinct_runs_can_be_reported_by_correct_source_and_reject_swapped_sources(tmp_path):
+    correct = fb.DRAFT_OK.replace("批大小设为 32，", "运行 A 的配置批大小为 32 [@configs/run-a.yaml:2]。\n"
+                                "运行 B 的配置批大小为 64 [@configs/run-b.yaml:2]。\n")
+    clean, report, _ = run_pipeline(tmp_path, correct, with_run_b=True)
+    assert clean.returncode == 0, report
+    assert [claim["source"] for claim in report["pinned_evidence_matches"]] == ["configs/run-a.yaml", "configs/run-b.yaml"]
+    assert next(item for item in report["conflicts"] if item["name"] == "batch_size")["distinguished_by_pinned_sources"]
+    swapped = correct.replace("32 [@configs/run-a", "64 [@configs/run-a").replace("64 [@configs/run-b", "32 [@configs/run-b")
+    rejected, report, _ = run_pipeline(tmp_path, swapped, with_run_b=True)
+    assert rejected.returncode == 1
+    assert [item["token"] for item in report["source_pin_issues"]] == ["64", "32"]
+    assert report["source_role_matches"] == []
+
+
+def test_evidence_table_retains_both_configuration_sources(tmp_path):
+    materials = fb.build_materials(tmp_path / "materials", with_run_b=True)
+    table, facts = tmp_path / "evidence.md", tmp_path / "facts.jsonl"
+    proc = subprocess.run([sys.executable, os.path.join(SCRIPTS, "extract_facts.py"), materials,
+                           str(facts), "--evidence-table", str(table)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    rows = table.read_text(encoding="utf-8").splitlines()
+    options = [row for row in rows if "batch_size |" in row and "| config |" in row]
+    assert any("| 32 |" in row and "run-a" in row for row in options)
+    assert any("| 64 |" in row and "run-b" in row for row in options)
+
+
 def test_batch_size_seed_swap_detected(tmp_path):
     proc, rep, _ = run_pipeline(tmp_path, fb.DRAFT_SWAPPED)
     assert proc.returncode == 1
@@ -218,3 +267,21 @@ def test_facts_preserve_line_numbers_and_units(tmp_path):
     # 原始文件行号与来源可回溯
     for f in facts:
         assert f["source"] and "line" in f and "context" in f
+def test_final_parameter_table_checks_exact_source_and_shared_body_pins(tmp_path):
+    from pathlib import Path
+
+    materials = fb.build_materials(tmp_path / "materials")
+    facts = tmp_path / "facts.jsonl"
+    draft = fb.write_draft(tmp_path / "draft.md", fb.DRAFT_OK.replace(
+        "批大小设为 32，学习率设为 0.001，训练轮数设为 100。",
+        "批大小设为 32 [@configs/run-a.yaml:2]。\n学习率设为 0.001，训练轮数设为 100。"))
+    report, table = tmp_path / "report.json", tmp_path / "parameters.md"
+    subprocess.run([sys.executable, str(Path(SCRIPTS) / "extract_facts.py"), materials, str(facts)], check=True)
+    header = "| 参数 | 取值 | 单位 | 作用对象 | 来源（文件:行） | 状态 |\n|---|---|---|---|---|---|\n"
+    command = [sys.executable, str(Path(SCRIPTS) / "check_consistency.py"), str(draft), str(facts),
+               str(report), "--parameter-table", str(table)]
+    table.write_text(header + "| batch_size | 32 | — | train | configs/run-a.yaml:2 | 已核对 |\n", encoding="utf-8")
+    subprocess.run(command, check=True)
+    table.write_text(header + "| batch_size | 42 | — | train | configs/run-a.yaml:2 | 已核对 |\n", encoding="utf-8")
+    assert subprocess.run(command).returncode == 1
+    assert json.loads(report.read_text(encoding="utf-8"))["parameter_table"]["issues"]

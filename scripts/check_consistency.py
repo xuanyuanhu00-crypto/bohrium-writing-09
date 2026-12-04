@@ -16,8 +16,10 @@
 - 六要素（方法步骤/实验设置/参数/数据集/对照实验/复现与限制）按中英文
   关键词检测覆盖，缺失要素计入 missing_elements。
 """
+import argparse
 import json
 import math
+from pathlib import Path, PurePosixPath
 import re
 import sys
 
@@ -26,7 +28,17 @@ RE_ACK = re.compile(r"待作者确认|待确认|TOCONFIRM", re.I)
 # 与 GPU 设备序号（cuda:0）——这些数字不是参数取值
 RE_HEADING_NUM = re.compile(r"^\s*#{1,6}\s*\d+(?:\.\d+)*[、.]?\s*")
 RE_CITATION = re.compile(r"[\w\-./\\]{2,}\.[A-Za-z]{1,5}:\d+|cuda:\d+", re.I)
+PIN_TOKEN = re.compile(r"\[@[^\]\r\n]*(?:\]|$)")
+PIN_LOCATOR = re.compile(r"\[@([^:\]\r\n]+):([1-9][0-9]*)\]")
 PARAMETER_LINK = re.compile(r"(?:[\s|\x60=：:]*|[\s|\x60]*(?:was set to|set to|was|is|were|设为|设置为|为)[\s|:=：\x60]*)", re.I)
+SOURCE_ROLES = {
+    "code_default": r"\b(?:code default|default)\b|代码默认|默认",
+    "config": r"\b(?:configured|configuration|config file)\b|配置文件中(?:的)?|配置(?:中的)?",
+    "log_kv": r"\b(?:actual run|run log|logged|measured)\b|实际运行(?:中|的)?|运行日志(?:中|的)?|实测",
+    "cli_arg": r"\b(?:command-line|command line|cli)\b|命令行(?:中的)?",
+}
+ROLE_PREFIX = re.compile(r"(?:" + "|".join(f"(?P<{key}>{pattern})" for key, pattern in SOURCE_ROLES.items())
+                         + r")[\s:：`|]*$", re.I)
 ALIASES = {"learning_rate": ("学习率", "lr"), "batch_size": ("批大小", "批次大小"),
            "epochs": ("训练轮数", "轮数"), "seed": ("随机种子",),
            "instrument": ("仪器", "型号", "仪器型号"), "device": ("设备", "装置"),
@@ -131,8 +143,9 @@ def value_matches(token, unit, facts_by_val):
     qty = norm_qty(tv, pct=token.endswith("%"), unit=unit)
     if qty in facts_by_val:
         return facts_by_val[qty]
-    return next((f for (dim, value), f in facts_by_val.items()
-                 if dim == qty[0] and math.isclose(qty[1], value, rel_tol=1e-9, abs_tol=1e-12)), [])
+    return [fact for (dim, value), facts in facts_by_val.items()
+            if dim == qty[0] and math.isclose(qty[1], value, rel_tol=1e-9, abs_tol=1e-12)
+            for fact in facts]
 
 
 def norm_text_value(text):
@@ -140,11 +153,88 @@ def norm_text_value(text):
     return re.sub(r"\s+", "", str(text)).casefold()
 
 
+def relative_source(path):
+    path = path.replace("\\", "/")
+    parts = PurePosixPath(path)
+    if not path.strip() or parts.is_absolute() or ".." in parts.parts or ":" in path or parts.as_posix() == ".":
+        return None
+    return parts.as_posix()
+
+
+def pending_pin(pins, numbers):
+    if len(pins) != 1 or len(numbers) != 1:
+        return None, "one pinned, named numeric parameter per line is required"
+    marker = PIN_LOCATOR.fullmatch(pins[0])
+    source = relative_source(marker[1]) if marker else None
+    if source is None:
+        return None, "expected a relative file and positive line in [@file:line]"
+    return (source, int(marker[2])), None
+
+
+def parameter_keys(name):
+    normalized = re.sub(r"[\s_\-]+", "_", name.rsplit(".", 1)[-1].casefold())
+    canonical = "learning_rate" if normalized == "lr" else normalized
+    return {canonical, *ALIASES.get(canonical, ())}
+
+
+def audit_parameter_table(path, facts, pins):
+    index = {}
+    for fact in facts:
+        key = (relative_source(fact["source"]), fact["line"])
+        index.setdefault(key, []).append(fact)
+    verified, issues = [], []
+    active = False
+    for lineno, raw in enumerate(Path(path).read_text(encoding="utf-8-sig").splitlines(), 1):
+        if not raw.strip().startswith("|"):
+            active = False
+            continue
+        fields = [part.strip().strip("`") for part in raw.strip().strip("|").split("|")]
+        if fields[:3] == ["参数", "取值", "单位"] and len(fields) == 6:
+            active = True
+            continue
+        if not active or all(re.fullmatch(r":?-+:?", field) for field in fields):
+            continue
+        if len(fields) != 6:
+            issues.append({"line": lineno, "reason": "parameter row must contain six cells"})
+            continue
+        name, value, unit, subject, source, state = fields
+        if state == "待作者确认":
+            continue
+        filename, _, source_line = source.rpartition(":")
+        source = relative_source(filename)
+        factual = index.get((source, int(source_line)), []) if source and source_line.isdecimal() else []
+        recognized_unit = unit if RE_UNIT.fullmatch(unit) else ""
+        qty = parse_qty(f"{value} {recognized_unit}")
+        matches = [fact for fact in factual if parameter_keys(fact["name"]) & parameter_keys(name)
+                   and (parse_qty(fact["value"]) == qty if qty is not None
+                        else norm_text_value(fact["value"]) == norm_text_value(value))]
+        if not matches or not subject or state not in {"已核对", "冲突"}:
+            issues.append({"line": lineno, "parameter": name, "reason": "table row lacks matching evidence or status"})
+            continue
+        verified.append({"line": lineno, "parameter": name, "source": source, "source_line": int(source_line),
+                         "quantity": qty})
+    if not verified:
+        issues.append({"reason": "no verified rows in the submitted parameter table"})
+    for pin in pins:
+        if not any(pin["source"] == row["source"] and pin["source_line"] == row["source_line"]
+                   and pin["quantity"] == row["quantity"]
+                   and parameter_keys(pin["parameter"]) & parameter_keys(row["parameter"]) for row in verified):
+            issues.append({"draft_line": pin["line"], "parameter": pin["parameter"],
+                           "reason": "pinned manuscript parameter is absent from the verified table"})
+    return {"verified_rows": verified, "issues": issues}
+
+
 def main(argv):
-    if len(argv) != 4:
-        sys.stderr.write("usage: check_consistency.py <draft.md> <facts.jsonl> <report.json>\n")
-        return 2
-    draft_path, facts_path, report_path = argv[1], argv[2], argv[3]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("draft")
+    parser.add_argument("facts")
+    parser.add_argument("report")
+    parser.add_argument("--parameter-table", help="verify the final six-column Markdown parameter table")
+    args = parser.parse_args(argv[1:])
+    draft_path, facts_path, report_path = args.draft, args.facts, args.report
+    inputs = [Path(path).resolve() for path in (draft_path, facts_path, args.parameter_table) if path]
+    if Path(report_path).resolve() in inputs:
+        parser.error("Report must differ from inputs")
     try:
         with open(draft_path, "r", encoding="utf-8") as fh:
             draft_lines = fh.readlines()
@@ -180,14 +270,26 @@ def main(argv):
         parameter = None
 
     sourced, unsourced, acknowledged, value_only = [], [], [], []
+    scoped_matches, scoped_conflicts = [], []
+    scoped_fact_keys = set()
+    pinned_matches, pin_issues = [], []
+    pinned_fact_keys = set()
     for i, line in enumerate(draft_lines, 1):
         if RE_ACK.search(line):
             bucket = acknowledged
         else:
             bucket = None
-        scan = RE_CITATION.sub("", RE_HEADING_NUM.sub("", line))
+        pins = PIN_TOKEN.findall(line.rstrip("\r\n"))
+        scan = RE_CITATION.sub("", RE_HEADING_NUM.sub("", PIN_TOKEN.sub("", line)))
         names = list(parameter.finditer(scan)) if parameter else []
-        for m in RE_NUM.finditer(scan):
+        numbers = list(RE_NUM.finditer(scan))
+        pin = None
+        if pins:
+            pin, issue = pending_pin(pins, numbers)
+            if issue:
+                pin_issues.append({"line": i, "reason": issue, "markers": pins})
+                continue
+        for m in numbers:
             token = m.group(1)
             unit_m = None if token.endswith("%") else RE_UNIT.match(scan, m.end())
             unit = unit_m.group(1) if unit_m else None
@@ -199,7 +301,32 @@ def main(argv):
                    "context": line.strip()[:160]}
             if unit:
                 rec["unit"] = unit
+            prefix = ROLE_PREFIX.search(scan[:label.start()]) if label else None
+            if prefix:
+                role = prefix.lastgroup
+                rec.update(parameter=label[0], required_source_kind=role)
+                allowed = [fact for fact in hit if fact.get("kind") == role]
+                if hit and not allowed and bucket is None:
+                    rec["available_source_kinds"] = sorted({fact.get("kind", "unknown") for fact in hit})
+                    scoped_conflicts.append(rec)
+                hit = allowed
+            if pin:
+                exact = [fact for fact in hit if label is not None and
+                         (relative_source(fact["source"]), fact["line"]) == pin]
+                if not exact:
+                    pin_issues.append({"line": i, "parameter": label[0] if label else None,
+                                       "token": token, "source": pin[0], "source_line": pin[1],
+                                       "reason": "pinned source does not attest this named value and source role"})
+                    continue
+                hit = exact
+                pinned_matches.append({"line": i, "parameter": label[0], "token": token,
+                                       "source": pin[0], "source_line": pin[1],
+                                       "quantity": norm_qty(to_float(token), pct=token.endswith("%"), unit=unit)})
+                pinned_fact_keys.update((fact["norm"], pin[0], parse_qty(fact["value"])) for fact in exact)
             if hit:
+                if prefix:
+                    scoped_matches.append(rec)
+                    scoped_fact_keys.update((fact["norm"], role, parse_qty(fact["value"])) for fact in hit)
                 rec["source"] = ["%s:%s (%s=%s)" % (h["source"], h["line"],
                                                     h["name"], h["value"])
                                  for h in hit[:3]]
@@ -231,15 +358,34 @@ def main(argv):
         # 草稿中同一行同时提到该参数名与并置/待确认标记 → 视为已处置
         names = {norm, norm.replace("_", " "), norm.replace("_", "-")}
         names |= {f["name"].lower() for v in vals.values() for f in v}
-        addressed = any(
+        explicitly_unresolved = any(
             any(n in line.lower() for n in names) and re_addr.search(line)
             for line in draft_lines)
+        by_kind = {}
+        for group in vals.values():
+            for fact in group:
+                by_kind.setdefault(fact.get("kind"), set()).add(parse_qty(fact["value"]))
+        scoped = len(by_kind) > 1 and all(
+            kind in SOURCE_ROLES and len(values) == 1
+            and all(value is not None and (norm, kind, value) in scoped_fact_keys for value in values)
+            for kind, values in by_kind.items())
+        values_by_file = {}
+        for flists in vals.values():
+            for fact in flists:
+                filepath = relative_source(fact["source"])
+                if filepath:
+                    values_by_file.setdefault(filepath, set()).add(parse_qty(fact["value"]))
+        pinned_values = {next(iter(values)) for filepath, values in values_by_file.items()
+                         if len(values) == 1 and (norm, filepath, next(iter(values))) in pinned_fact_keys}
+        pinned = len(pinned_values) == len(clusters)
         conflicts.append({
             "name": norm,
             "values": {v: ["%s:%s" % (f["source"], f["line"])
                            for f in flists[:4]]
                        for v, flists in vals.items()},
-            "addressed": addressed,
+            "addressed": explicitly_unresolved or scoped or pinned,
+            "distinguished_by_source_role": scoped,
+            "distinguished_by_pinned_sources": pinned,
         })
     open_conflicts = [c for c in conflicts if not c["addressed"]]
 
@@ -292,6 +438,10 @@ def main(argv):
                     "acknowledged": len(acknowledged)},
         "unsourced_numbers": unsourced,
         "value_only_matches_needing_review": value_only,
+        "source_role_matches": scoped_matches,
+        "source_role_mismatches": scoped_conflicts,
+        "pinned_evidence_matches": pinned_matches,
+        "source_pin_issues": pin_issues,
         "acknowledged_numbers": acknowledged[:50],
         "conflicts": conflicts,
         "open_conflicts": len(open_conflicts),
@@ -300,6 +450,13 @@ def main(argv):
         "element_coverage": coverage,
         "missing_elements": missing,
     }
+    table_issues = []
+    if args.parameter_table:
+        try:
+            report["parameter_table"] = audit_parameter_table(args.parameter_table, facts, pinned_matches)
+        except (OSError, ValueError) as error:
+            parser.exit(2, f"Could not review parameter table: {error}\n")
+        table_issues = report["parameter_table"]["issues"]
     with open(report_path, "w", encoding="utf-8") as fh:
         json.dump(report, fh, ensure_ascii=False, indent=2)
 
@@ -309,7 +466,7 @@ def main(argv):
         % (len(sourced), len(unsourced), len(acknowledged), len(conflicts),
            len(open_conflicts), len(string_conflicts), len(open_string_conflicts),
            ",".join(missing) if missing else "none"))
-    return 1 if (unsourced or open_conflicts or open_string_conflicts or missing) else 0
+    return 1 if (unsourced or pin_issues or open_conflicts or open_string_conflicts or missing or table_issues) else 0
 
 
 if __name__ == "__main__":
